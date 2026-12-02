@@ -48,6 +48,7 @@ import asyncio
 import os
 import select
 import shutil
+import time
 import traceback
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -376,6 +377,19 @@ def bound(room: RoomRoute, launch: Register) -> Route:
     return Route(kind=room.kind, answer=answered)
 
 
+class Answered(Model, arbitrary_types_allowed=True):
+    """A watched request's last answer, shared by every watch of it: the count of changes it was begun at, and when it was done and how long it took, in seconds on the dispatcher's timer."""
+
+    count: int
+    reply: Reply
+    done: float
+    took: float
+
+    def rested(self, paced: float, now: float) -> float:
+        """Return how long until its request may be answered again, at `now`: `paced` times as long as this answer took, from when it was done."""
+        return max(0.0, self.done + paced * self.took - now)
+
+
 class Dispatcher(Model, arbitrary_types_allowed=True):
     """One typed request per connection, answered by the route its kind names, and one reply; on the watch socket, a request's replies as they change."""
 
@@ -386,6 +400,24 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
     changes: Changes
     """Told once each request is answered, since it may have changed what the
     service holds; waited on by each watch."""
+    paced: float = 3.0
+    """How many times as long as a watched answer took its request waits
+    before it's answered again. Every hook of every session is a change, so a
+    request watched at each change and slow to answer, the inbox's every
+    thread at seconds a time, held the event loop whole while a page watched
+    it, and a room's call waited minutes behind it. Paced, it takes a quarter of
+    the loop at most, and a quick one still comes at once."""
+    timer: Callable[[], float] = time.monotonic
+    """Seconds on a clock that only moves forward, which a watched answer's
+    cost is measured on; a test gives its own."""
+    rest: Callable[[float], Awaitable[None]] = asyncio.sleep
+    """How a watch waits out its request's pace; a test gives its own."""
+    shared: dict[str, Answered] = Field(default_factory=dict)
+    """Each request watched, by its JSON, with its last answer, which every
+    watch of it is given within its pace: however many pages watch it, it's
+    answered once a pace at most."""
+    watchers: dict[str, int] = Field(default_factory=dict)
+    """How many watches each request has, so its answer goes with its last."""
 
     async def connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -451,7 +483,7 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
             writer.close()
 
     async def replies(self, raw: str) -> AsyncGenerator[Reply]:
-        """Yield the replies to one request watched: its answer at once, then again at each change, or as its route's own watch yields them (`Route.watch`), a refusal last.
+        """Yield the replies to one request watched: its answer at once, then again at each change once its pace has gone by (`paced`), or as its route's own watch yields them (`Route.watch`), a refusal last.
 
         A route's watch that refuses or fails is refused as an answer is
         (`answered`).
@@ -470,10 +502,38 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
             except Exception as failure:
                 yield self.failed(routed.kind, failure)
             return
-        while True:
-            seen = self.changes.count
-            yield await self.answered(raw)
-            await self.changes.after(seen)
+        self.watchers[raw] = self.watchers.get(raw, 0) + 1
+        try:
+            while True:
+                answer = await self.watched(raw)
+                yield answer.reply
+                await self.rest(answer.rested(self.paced, self.timer()))
+                await self.changes.after(answer.count)
+        finally:
+            self.watchers[raw] -= 1
+            if not self.watchers[raw]:
+                del self.watchers[raw]
+                self.shared.pop(raw, None)
+
+    async def watched(self, raw: str) -> Answered:
+        """Answer a request watched, or give its last answer where nothing has changed since it was begun or its pace hasn't gone by: so however many watch it, it's answered once a pace at most.
+
+        A watch starting within its pace is given the answer before, at most
+        a pace old, and the next once the pace has gone by.
+        """
+        last = self.shared.get(raw)
+        if last is not None and (
+            last.count == self.changes.count
+            or last.rested(self.paced, self.timer()) > 0
+        ):
+            return last
+        count = self.changes.count
+        began = self.timer()
+        reply = await self.answered(raw)
+        done = self.timer()
+        answer = Answered(count=count, reply=reply, done=done, took=done - began)
+        self.shared[raw] = answer
+        return answer
 
     def routed(self, raw: str) -> Route | Refused:
         """Return the route one request's kind names, or refuse a request that doesn't parse, or of no kind routed."""
