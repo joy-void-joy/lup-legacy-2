@@ -634,6 +634,22 @@ def test_marking_a_file_reviewed_approves_its_flags_only_where_it_stands_as_show
     assert str(unknown_party.value) == "lup's inbox has never heard of the conversation"
 
 
+def test_a_version_only_the_repository_keeps_is_marked_reviewed(
+    bare: Path, shell: Shell, clock: FakeClock, tmp_path: Path
+) -> None:
+    """A version the drawer shows that this worktree's store never kept, one marked in another worktree or before the file moved, is read from the repository, so the mark is made and a landing waiting on it goes on."""
+    delivery = alone(tmp_path, clock)
+    branch = Branch(bare, shell, delivery, clock)
+    reader = branch.reader(tmp_path)
+    branch.wrote("src/pkg/a.py", "a = 1\n")
+    elsewhere = tmp_path / "elsewhere.py"
+    elsewhere.write_text("a = 9\n")
+    held = shell.git(branch.feat, "hash-object", "-w", str(elsewhere))
+    viewed = ViewedFile(path=Path("src/pkg/a.py"), version=held)
+    reviewed = reader.reviewed(ReviewSince(conversation=branch.party, files=[viewed]))
+    assert Path("src/pkg/a.py") in reviewed.reviewed
+
+
 def test_a_file_the_operator_saw_in_an_item_is_shown_from_the_version_kept_beside_it(
     bare: Path, shell: Shell, clock: FakeClock, tmp_path: Path
 ) -> None:
