@@ -400,12 +400,12 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
     changes: Changes
     """Told once each request is answered, since it may have changed what the
     service holds; waited on by each watch."""
-    paced: float = 3.0
+    paced: float = 6.0
     """How many times as long as a watched answer took its request waits
     before it's answered again. Every hook of every session is a change, so a
     request watched at each change and slow to answer, the inbox's every
     thread at seconds a time, held the event loop whole while a page watched
-    it, and a room's call waited minutes behind it. Paced, it takes a quarter of
+    it, and a room's call waited minutes behind it. Paced, it takes a seventh of
     the loop at most, and a quick one still comes at once."""
     timer: Callable[[], float] = time.monotonic
     """Seconds on a clock that only moves forward, which a watched answer's
@@ -414,10 +414,12 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
     """How a watch waits out its request's pace; a test gives its own."""
     shared: dict[str, Answered] = Field(default_factory=dict)
     """Each request watched, by its JSON, with its last answer, which every
-    watch of it is given within its pace: however many pages watch it, it's
-    answered once a pace at most."""
+    watch of it is given within its pace, one opened again since included: a
+    page closes and opens its watches as the operator moves through it, and
+    however many there are, the request is answered once a pace at most."""
     watchers: dict[str, int] = Field(default_factory=dict)
-    """How many watches each request has, so its answer goes with its last."""
+    """How many watches each request has, so its answer goes once none
+    watches it and its pace has gone by."""
 
     async def connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -513,7 +515,18 @@ class Dispatcher(Model, arbitrary_types_allowed=True):
             self.watchers[raw] -= 1
             if not self.watchers[raw]:
                 del self.watchers[raw]
-                self.shared.pop(raw, None)
+            self.pruned()
+
+    def pruned(self) -> None:
+        """Drop the last answer of each request no watch holds whose pace has gone by."""
+        now = self.timer()
+        gone = [
+            raw
+            for raw, answer in self.shared.items()
+            if raw not in self.watchers and not answer.rested(self.paced, now)
+        ]
+        for raw in gone:
+            del self.shared[raw]
 
     async def watched(self, raw: str) -> Answered:
         """Answer a request watched, or give its last answer where nothing has changed since it was begun or its pace hasn't gone by: so however many watch it, it's answered once a pace at most.
