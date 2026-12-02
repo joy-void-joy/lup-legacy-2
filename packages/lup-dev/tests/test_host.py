@@ -1680,25 +1680,27 @@ class Slow:
 def test_a_watched_request_slow_to_answer_waits_its_pace_however_often_things_change() -> (
     None
 ):
-    """A request watched at each change, slow to answer, is answered again only once it has waited three times as long as its answer took, so the service's other calls aren't held behind it."""
+    """A request watched at each change, slow to answer, is answered again only once it has waited its pace, a multiple of how long its answer took, so the service's other calls aren't held behind it."""
     slow = Slow(cost=2.0)
 
-    async def watched() -> None:
+    async def watched() -> Dispatcher:
         changes = Changes()
-        replies = slow.dispatcher(changes).replies(ListLaunches().model_dump_json())
+        dispatcher = slow.dispatcher(changes)
+        replies = dispatcher.replies(ListLaunches().model_dump_json())
         await anext(replies)
         for _ in range(5):
             changes.changed()
         await anext(replies)
         await replies.aclose()
+        return dispatcher
 
-    asyncio.run(watched())
+    dispatcher = asyncio.run(watched())
     assert slow.answers == 2
-    assert slow.rests[0] == 3 * slow.cost
+    assert slow.rests[0] == dispatcher.paced * slow.cost
 
 
 def test_watches_of_one_request_share_its_answer_within_its_pace() -> None:
-    """Two pages watching one request make one answer between them while its pace runs, and the request's answer goes once neither watches it."""
+    """Pages watching one request make one answer between them while its pace runs, a watch closed and opened again included, and the request's answer goes once none watches it and its pace has gone by."""
     slow = Slow(cost=2.0)
     raw = ListLaunches().model_dump_json()
 
@@ -1714,6 +1716,12 @@ def test_watches_of_one_request_share_its_answer_within_its_pace() -> None:
         await anext(second)
         await first.aclose()
         await second.aclose()
+        again = dispatcher.replies(raw)
+        await anext(again)
+        await again.aclose()
+        assert slow.answers == 2
+        slow.now += dispatcher.paced * slow.cost
+        dispatcher.pruned()
         return dispatcher
 
     dispatcher = asyncio.run(watched())

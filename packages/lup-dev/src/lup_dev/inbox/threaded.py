@@ -102,7 +102,7 @@ from lup_ledger.threads import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
 type Section = Literal["waiting on you", "new", "every thread"]
@@ -122,6 +122,22 @@ type Stated = Annotated[
     Parked | Done | Settled | Declined | Reopened, Field(discriminator="kind")
 ]
 """A thread's status, as its latest edge saying one says it."""
+
+
+def grouped[K, V](pairs: Iterable[tuple[K, V]]) -> dict[K, list[V]]:
+    """Group `pairs` by their first, in one pass: each group in the order given, the groups in the order each first came.
+
+    Asking each key's pairs of the whole list would read every pair once a
+    key, as reading every thread did, which took seconds a reading on a
+    ledger of 221 threads and 13,000 items, at every hook.
+
+    >>> grouped([(2, "a"), (1, "b"), (2, "c")])
+    {2: ['a', 'c'], 1: ['b']}
+    """
+    groups: dict[K, list[V]] = {}
+    for key, value in pairs:
+        groups.setdefault(key, []).append(value)
+    return groups
 
 
 class Joined(Model):
@@ -208,14 +224,13 @@ class Ledgered(Model):
         )
         return cls(
             threads=numbers,
-            members={
-                number: [member for target, member in joined if target == number]
-                for number in dict.fromkeys(target for target, _ in joined)
-            },
+            members=grouped(joined),
             statuses={each.target: each for each in statuses},
             marks={
-                number: Marks.read([each for each in statuses if each.target == number])
-                for number in dict.fromkeys(each.target for each in statuses)
+                number: Marks.read(said)
+                for number, said in grouped(
+                    (each.target, each) for each in statuses
+                ).items()
             },
             checks={each.number: each for each in checks},
             answers={each.target: each for each in answers},
