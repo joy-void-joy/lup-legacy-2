@@ -83,6 +83,7 @@ from lup_dev.host.service import (
     UNDECIDED,
     Answerer,
     Companion,
+    Dispatcher,
     Handler,
     HostService,
     Program,
@@ -90,6 +91,7 @@ from lup_dev.host.service import (
     Route,
     executed,
 )
+from lup_dev.host.watch import Changes
 from lup_dev.host.workers import (
     LaunchJudge,
     LaunchModules,
@@ -1640,6 +1642,83 @@ def test_a_watch_answers_at_once_then_again_each_time_its_reply_changes(
     assert names(first) == []
     assert names(second) == ["one"]
     assert names(third) == ["renamed"]
+
+
+class Slow:
+    """A request that takes `cost` seconds to answer, on a clock that moves only as it answers and as a watch rests."""
+
+    def __init__(self, cost: float) -> None:
+        self.cost = cost
+        self.now = 0.0
+        self.answers = 0
+        self.rests: list[float] = []
+
+    def timer(self) -> float:
+        return self.now
+
+    async def rest(self, seconds: float) -> None:
+        self.rests.append(seconds)
+        self.now += seconds
+
+    async def answer(self, raw: str) -> Reply:
+        self.now += self.cost
+        self.answers += 1
+        return Listed(launches=[])
+
+    def dispatcher(self, changes: Changes) -> Dispatcher:
+        kind = ListLaunches.named()
+        return Dispatcher(
+            routes={kind: Route(kind=kind, answer=self.answer)},
+            answering="the test",
+            say=lambda line: None,
+            changes=changes,
+            timer=self.timer,
+            rest=self.rest,
+        )
+
+
+def test_a_watched_request_slow_to_answer_waits_its_pace_however_often_things_change() -> (
+    None
+):
+    """A request watched at each change, slow to answer, is answered again only once it has waited three times as long as its answer took, so the service's other calls aren't held behind it."""
+    slow = Slow(cost=2.0)
+
+    async def watched() -> None:
+        changes = Changes()
+        replies = slow.dispatcher(changes).replies(ListLaunches().model_dump_json())
+        await anext(replies)
+        for _ in range(5):
+            changes.changed()
+        await anext(replies)
+        await replies.aclose()
+
+    asyncio.run(watched())
+    assert slow.answers == 2
+    assert slow.rests[0] == 3 * slow.cost
+
+
+def test_watches_of_one_request_share_its_answer_within_its_pace() -> None:
+    """Two pages watching one request make one answer between them while its pace runs, and the request's answer goes once neither watches it."""
+    slow = Slow(cost=2.0)
+    raw = ListLaunches().model_dump_json()
+
+    async def watched() -> Dispatcher:
+        changes = Changes()
+        dispatcher = slow.dispatcher(changes)
+        first = dispatcher.replies(raw)
+        second = dispatcher.replies(raw)
+        await anext(first)
+        await anext(second)
+        changes.changed()
+        await anext(first)
+        await anext(second)
+        await first.aclose()
+        await second.aclose()
+        return dispatcher
+
+    dispatcher = asyncio.run(watched())
+    assert slow.answers == 2
+    assert dispatcher.shared == {}
 
 
 class Looking(RepositoryAsking):
