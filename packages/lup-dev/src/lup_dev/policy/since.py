@@ -861,7 +861,13 @@ class Reader(Model, arbitrary_types_allowed=True):
     def kept(
         self, standing: Standing, versions: list[str], landed: list[str | None]
     ) -> dict[str, bytes]:
-        """Return the content of each of `versions`, by git's id for it: those of `landed`, at a landing's tip, and every one of a branch alone, from the repository, the rest from the worktree's store, each read by one `git cat-file`; refused, naming them, where it keeps any not, as a version the page shows."""
+        """Return the content of each of `versions`, by git's id for it: those of `landed`, at a landing's tip, and every one of a branch alone, from the repository, the rest from the worktree's store, each read by one `git cat-file`.
+
+        Where that read fails, each is read where it's kept (`recovered`): a
+        version the worktree's store lacks, one marked in another worktree's
+        drawer or before its file moved, is the repository's. Refused, naming
+        them, only for those neither keeps, as a version the page shows.
+        """
         wanted = list(dict.fromkeys(versions))
         from_git = (
             wanted
@@ -881,19 +887,39 @@ class Reader(Model, arbitrary_types_allowed=True):
                     )
                 )
         except GitError:
-            store = standing.store
-            lost = [
-                each
-                for each in wanted
-                if store is None or each in from_git or store.object(each) is None
-            ]
-            where = "the repository" if store is None else "the worktree's store"
-            message = (
-                f"{where} keeps no {', '.join(lost)}, a version the page shows: "
-                "read the drawer again"
-            )
-            raise InboxError(message) from None
+            return recovered(git, standing.store, wanted)
         return found
+
+
+def recovered(git: Git, store: Store | None, wanted: list[str]) -> dict[str, bytes]:
+    """Read each of `wanted` from the worktree's `store` where it keeps it, else from the repository `git` is pinned to; refuse, naming them, those neither keeps, as a version the page shows.
+
+    The version a drawer shows a file from is the one the operator last marked,
+    and a mark made in another worktree's drawer, or before the file moved, is a
+    version this worktree's store never kept, which the repository holds. Read
+    from the store alone, the mark couldn't be made again, and a landing waiting
+    on it waited for good.
+    """
+    stored = {
+        each: content
+        for each in wanted
+        if store is not None and (content := store.object(each)) is not None
+    }
+    rest = [each for each in wanted if each not in stored]
+    held = [
+        each
+        for each in rest
+        if git.run("cat-file", "-e", each, ok=[0, 1, 128]).status == 0
+    ]
+    lost = [each for each in rest if each not in held]
+    if lost:
+        where = "the repository" if store is None else "the worktree's store"
+        message = (
+            f"{where} keeps no {', '.join(lost)}, a version the page shows: "
+            "read the drawer again"
+        )
+        raise InboxError(message)
+    return stored | dict(zip(held, git.contents(held), strict=True))
 
 
 class Standing(Model, arbitrary_types_allowed=True):
