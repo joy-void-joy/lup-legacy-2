@@ -4132,9 +4132,9 @@ def private_check() -> None:
     reads the list kept for the repository, building it where none is, as a
     launch would; in a room, which never sees the list, the host reads them on
     the launch's request socket. Where no launch was approved on this machine,
-    as in CI, or the host can't be reached from a room, it says so and passes:
-    the push or the post is where a value is refused. Where the list can't be
-    built, it fails, saying why.
+    as in CI, or the host can't be reached from a room or doesn't answer within
+    the room's timeout, it says so and passes: the push or the post is where a
+    value is refused. Where the list can't be built, it fails, saying why.
     """
     root = toplevel(Path.cwd())
     files = worktree_files(root)
@@ -4145,6 +4145,12 @@ def private_check() -> None:
             scan = room.ask(Scanning(files=files, head=head), Read)
         except HostError as refused:
             typer.echo(f"Values never published weren't read: the host said {refused}.")
+            return
+        except TimeoutError:
+            typer.echo(
+                "Values never published weren't read: the host didn't answer "
+                f"within {room.timeout.total_seconds():g} s."
+            )
             return
     else:
         common = Path(

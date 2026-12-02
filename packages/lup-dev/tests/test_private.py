@@ -8,6 +8,7 @@ stub (`StubFacts`); git runs for real on a scratch repository.
 import asyncio
 import os
 import shutil
+import socket
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -654,6 +655,28 @@ def test_the_gate_in_a_room_whose_host_doesn_t_answer_says_so_and_passes(
         "Values never published weren't read: the host said no handler for "
         "`private-scan`; a room's request socket answers list, show-holding.\n"
     )
+
+
+def test_the_gate_in_a_room_whose_host_is_too_busy_to_answer_says_so_and_passes(
+    forged: Path,
+    shell: Shell,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that takes the request but answers past the room's timeout doesn't fail the gate: the push is where a value is refused."""
+    gated(forged, shell)
+    path = tmp_path_factory.mktemp("busy") / "request.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as busy:
+        busy.bind(str(path))
+        busy.listen()
+
+        def room() -> RoomClient:
+            return RoomClient(socket=path, timeout=timedelta(milliseconds=50))
+
+        monkeypatch.setattr(cli, "RoomClient", room)
+        result = runner.invoke(cli.app, ["private", "check"])
+    assert result.exit_code == 0
+    assert result.output.startswith("Values never published weren't read")
 
 
 def test_a_launch_whose_limits_leave_out_fetching_reads_the_files_alone(
